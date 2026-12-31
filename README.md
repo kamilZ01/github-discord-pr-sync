@@ -154,7 +154,8 @@ User ID**. Once configured, the action posts real pings:
 - `pull_request.opened` → pings the PR author in the initial post, so the notification itself is a direct jump-link to the new forum thread
 - `pull_request.review_requested` → pings the requested reviewer, including reviewers that
   CODEOWNERS requests as the PR opens (even when that event's run creates the thread)
-- `pull_request_review.submitted` (approve / changes requested) → pings the PR author
+- `pull_request_review.submitted` (approve / changes requested, from people and bots) →
+  pings the PR author on every such review, even when the forum tag stays the same
 
 Only the explicit user IDs in this map are allowed to ping; `@everyone`, `@here`, and
 role mentions are always suppressed. Unmapped logins fall back to plain-text `@login`.
@@ -209,6 +210,8 @@ In one test repo, after wiring the caller workflow:
 - [ ] Submit a `Request changes` review → tag flips to `Changes Requested`.
 - [ ] Re-request the same reviewer → tag flips to `Re-review Requested`.
 - [ ] Submit an `Approve` review → tag reflects aggregate state (`Approved` if no other reviewer has outstanding changes requested).
+- [ ] Submit an approval or a change request from a bot (GitHub App) → a message names the
+      bot, and the tag stays as it was.
 - [ ] Edit the PR title → thread name updates.
 - [ ] Merge the PR → tag flips to `Merged`, thread name gets `🟣` prefix, and the
       `discord-thread:<id>` label is gone from the repo's labels page.
@@ -216,7 +219,7 @@ In one test repo, after wiring the caller workflow:
 > **Note:** In multi-reviewer scenarios the tag reflects the aggregate review
 > state, not just the latest individual review. For example, if reviewer A
 > approves but reviewer B still has changes requested, the tag stays
-> `Changes Requested`.
+> `Changes Requested`, and the approval's message says that changes are still requested.
 
 ## Caveats
 
@@ -233,8 +236,13 @@ In one test repo, after wiring the caller workflow:
   fired (runs are queued per PR), the thread is synced to `Merged` / `Closed` and the
   label is deleted; a close event that arrives after a reopen is skipped.
 - Discord forum tag names are matched **case-sensitively** — they must be exact.
-- PRs from forks are skipped (no access to secrets). Bot reviews are ignored, but PRs
-  opened by bots (e.g. Dependabot) still get threads.
+- PRs from forks are skipped (no access to secrets). PRs opened by bots (e.g. Dependabot)
+  still get threads.
+- Bot reviews post a message when they approve, request changes or are dismissed, but they
+  never move the forum tag: `Approved` and `Changes Requested` always mean that a person
+  said so. When someone approves while another reviewer, person or bot, still requests
+  changes, the approval's message says so. Plain review comments, from people or bots,
+  post nothing.
 - When a PR is merged or closed, the thread name is prefixed with `🟣` (merged) or
   `🔴` (closed without merge) so terminal PRs are easy to spot in the channel list.
   The prefix is removed if the PR is reopened. Editing a merged/closed PR's title
