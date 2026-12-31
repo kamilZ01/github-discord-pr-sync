@@ -249,11 +249,12 @@ function reviewEvent(event, eventName) {
   };
 }
 
-// The lifecycle state a thread's tags show, or null if they don't hold exactly
-// one lifecycle tag. Forum tags that people added don't count.
+// The lifecycle state an open PR's thread shows, or null if its tags don't hold
+// exactly one lifecycle tag. Forum tags that people added don't count. Merged and
+// Closed can't be right on an open PR (set by hand, or left by a failed close run).
 function shownState(tags, tagIds) {
   const states = TAG_NAMES.filter((name) => tags.includes(tagIds[name]));
-  return states.length === 1 ? states[0] : null;
+  return states.length === 1 && !isTerminalState(states[0]) ? states[0] : null;
 }
 
 function parseNextLink(linkHeader) {
@@ -305,16 +306,16 @@ function latestVerdicts(reviews) {
 
 // Whether anyone but `login`, bots included, has an open change request. The tag
 // can't answer this: it leaves out bots, and Draft or Re-review Requested hides it.
-async function othersRequestChanges(login, pr, owner, repo) {
-  const verdicts = latestVerdicts(await fetchReviews(owner, repo, pr.number));
+async function othersRequestChanges(login, loadReviews) {
+  const verdicts = latestVerdicts(await loadReviews());
   verdicts.delete(login);
   return [...verdicts.values()].includes("CHANGES_REQUESTED");
 }
 
-async function recomputeStateFromScratch(pr, owner, repo) {
+async function recomputeStateFromScratch(pr, loadReviews) {
   if (pr.state === "closed") return pr.merged ? "Merged" : "Closed";
   if (pr.draft) return "Draft";
-  const reviews = await fetchReviews(owner, repo, pr.number);
+  const reviews = await loadReviews();
   const humanReviews = reviews.filter((r) => r.user && !isBot(r.user));
   const states = [...latestVerdicts(humanReviews).values()];
   if (states.includes("CHANGES_REQUESTED")) return "Changes Requested";
@@ -328,29 +329,29 @@ async function recomputeStateFromScratch(pr, owner, repo) {
 }
 
 // `pr` is the freshly fetched PR: the event's own copy may be stale.
-async function computeDesiredState(event, eventName, pr, owner, repo) {
+async function computeDesiredState(event, eventName, pr, loadReviews) {
   const action = event.action;
 
   if (eventName === "pull_request") {
     if (action === "closed") return pr.merged ? "Merged" : "Closed";
     if (action === "converted_to_draft") return "Draft";
-    if (action === "ready_for_review") return await recomputeStateFromScratch(pr, owner, repo);
+    if (action === "ready_for_review") return await recomputeStateFromScratch(pr, loadReviews);
     if (action === "opened") return pr.draft ? "Draft" : "Open";
-    if (action === "reopened") return await recomputeStateFromScratch(pr, owner, repo);
+    if (action === "reopened") return await recomputeStateFromScratch(pr, loadReviews);
     if (action === "edited") return null; // title-only handling done elsewhere
     if (action === "review_requested") {
-      const reviews = await fetchReviews(owner, repo, pr.number);
+      const reviews = await loadReviews();
       const hasPriorHumanReview = reviews.some((r) => !isBot(r.user));
       return hasPriorHumanReview ? "Re-review Requested" : "Open";
     }
     if (action === "review_request_removed") {
-      return await recomputeStateFromScratch(pr, owner, repo);
+      return await recomputeStateFromScratch(pr, loadReviews);
     }
   }
 
   // Not the event's own verdict: another reviewer may still block, the PR may
   // be a draft, or a newer review may have replaced this one while it queued.
-  if (reviewEvent(event, eventName)) return await recomputeStateFromScratch(pr, owner, repo);
+  if (reviewEvent(event, eventName)) return await recomputeStateFromScratch(pr, loadReviews);
 
   return null;
 }
@@ -648,6 +649,9 @@ async function main() {
   } else {
     const name = threadName(current);
     const review = reviewEvent(event, eventName);
+    // At most one read per run, so the tag and the message see the same reviews.
+    let reviewsRead;
+    const loadReviews = () => (reviewsRead ??= fetchReviews(owner, repo, current.number));
     let thread = null;
     let desired;
     if (closed) {
@@ -660,7 +664,7 @@ async function main() {
         thread = await readThread(threadId, name);
         desired = shownState(thread.tags, tagIds);
       }
-      desired ??= await computeDesiredState(event, eventName, current, owner, repo);
+      desired ??= await computeDesiredState(event, eventName, current, loadReviews);
     }
     if (!desired) {
       console.log("No state change required.");
@@ -669,7 +673,7 @@ async function main() {
     const stillBlocked =
       !closed &&
       review?.verdict === "approved" &&
-      (await othersRequestChanges(review.login, current, owner, repo));
+      (await othersRequestChanges(review.login, loadReviews));
     let target;
     if (threadId) {
       target = { threadId, thread: thread ?? (await readThread(threadId, name)) };

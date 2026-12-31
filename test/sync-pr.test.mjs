@@ -1103,6 +1103,22 @@ test("bot verdict on a thread with an extra forum tag: keeps the lifecycle tag, 
   assert.doesNotMatch(r.stdout, /"applied_tags":\["3"\]/);
 });
 
+test("bot verdict on an open PR whose thread shows Closed: posts, resets the tag, doesn't archive", () => {
+  const r = runReview({ login: BOT, state: "approved", tag: "7", reviews: [[BOT, "APPROVED"]] });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\]/);
+  assert.match(r.stdout, /"applied_tags":\["2"\]/);
+  assert.doesNotMatch(r.stdout, /"archived":true/);
+});
+
+test("approval: tag and message come from one read of the reviews", () => {
+  // With two reads, a change request that lands between them would give an
+  // Approved tag and a "changes are still requested" message.
+  const r = runReview({ login: "bob", state: "approved", tag: "2", reviews: [["bob", "APPROVED"]] });
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout.match(/GET \S+\/reviews/g)?.length, 1);
+});
+
 test("bot approves after its own change request: message mentions no open change request", () => {
   const r = runReview({
     login: BOT,
