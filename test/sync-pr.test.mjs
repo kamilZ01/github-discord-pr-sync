@@ -69,6 +69,18 @@ function runFixture(fixture, eventName, extraEnv = {}) {
   });
 }
 
+// The PR-reviews GET body, oldest first, from [login, state] pairs. A login
+// ending in "[bot]" gets type "Bot", as GitHub sends it for an App.
+function reviewsJson(...reviews) {
+  return JSON.stringify(
+    reviews.map(([login, state], i) => ({
+      user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" },
+      state,
+      submitted_at: `2026-04-01T10:00:0${i}Z`,
+    })),
+  );
+}
+
 // ---------- Env validation ----------
 
 test("env validation: missing all required vars exits with error listing all", () => {
@@ -181,7 +193,9 @@ test("closed+merged PR: updates existing thread to Merged tag and prefixed name"
 });
 
 test("review submitted (changes_requested): updates thread to Changes Requested tag", () => {
-  const r = runFixture("review_changes_requested.json", "pull_request_review");
+  const r = runFixture("review_changes_requested.json", "pull_request_review", {
+    DRY_RUN_REVIEWS_JSON: reviewsJson(["bob", "CHANGES_REQUESTED"]),
+  });
   assert.equal(r.code, 0, r.stderr);
   // Changes Requested tag id (3) applied
   assert.match(r.stdout, /"applied_tags":\["3"\]/);
@@ -1012,4 +1026,232 @@ test("label delete fails for another reason: run fails", () => {
   });
   assert.equal(r.code, 1);
   assert.match(r.stderr, /403/);
+});
+
+// ---------- Reviews: message and tag ----------
+
+const BOT = "reviewer[bot]";
+const AUTHOR_MAP = JSON.stringify({ kz: "666666666666666666" });
+const AUTHOR_PING = /"allowed_mentions":\{"parse":\[\],"users":\["666666666666666666"\]\}/g;
+
+// A pull_request_review run. `state` is the event's lowercase review state;
+// `tag` is the tag the thread shows before the run.
+function runReview({ login, state, tag, reviews = [], action = "submitted", mutate, env = {} }) {
+  return runMutatedFixture(
+    "review_changes_requested.json",
+    "pull_request_review",
+    (e) => {
+      e.action = action;
+      e.review = { state, user: { login, type: login.endsWith("[bot]") ? "Bot" : "User" } };
+      e.sender = { login: action === "dismissed" ? "carol" : login };
+      mutate?.(e);
+    },
+    {
+      DISCORD_USER_MAP_JSON: AUTHOR_MAP,
+      DRY_RUN_REVIEWS_JSON: reviewsJson(...reviews),
+      ...(tag ? { DRY_RUN_CURRENT_TAG_ID: tag } : {}),
+      ...env,
+    },
+  );
+}
+
+const messagePosts = (r) => r.stdout.match(/POST \S+\/messages/g) || [];
+
+for (const [state, line] of [
+  ["approved", "✅ Approved by @reviewer[bot]"],
+  ["changes_requested", "🛠️ Changes requested by @reviewer[bot]"],
+]) {
+  test(`bot review (${state}): posts the verdict, pings the author, keeps the tag`, () => {
+    const r = runReview({
+      login: BOT,
+      state,
+      tag: "2",
+      reviews: [[BOT, state.toUpperCase()]],
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.stdout.includes(`"content":"${line} — cc <@666666666666666666>"`), r.stdout);
+    assert.equal(r.stdout.match(AUTHOR_PING)?.length, 1);
+    assert.doesNotMatch(r.stdout, /PATCH/);
+  });
+}
+
+test("bot verdict while a re-review is pending: keeps the Re-review Requested tag", () => {
+  // The reviews alone would say Changes Requested: a re-request leaves the
+  // person's old review in place.
+  const r = runReview({
+    login: BOT,
+    state: "approved",
+    tag: "4",
+    reviews: [["bob", "CHANGES_REQUESTED"], [BOT, "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\]/);
+  assert.doesNotMatch(r.stdout, /PATCH/);
+});
+
+test("bot approves while a person still blocks: message says so, tag stays Changes Requested", () => {
+  const r = runReview({
+    login: BOT,
+    state: "approved",
+    tag: "3",
+    reviews: [["bob", "CHANGES_REQUESTED"], [BOT, "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\] — changes are still requested/);
+  assert.doesNotMatch(r.stdout, /PATCH/);
+});
+
+test("bot comments only: no Discord writes", () => {
+  const r = runReview({ login: BOT, state: "commented", tag: "2", reviews: [[BOT, "COMMENTED"]] });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /No state change required/);
+  assert.doesNotMatch(r.stdout, /discord\.com/);
+});
+
+test("bot verdict on a draft: posts, keeps the Draft tag", () => {
+  const r = runReview({
+    login: BOT,
+    state: "changes_requested",
+    tag: "1",
+    reviews: [[BOT, "CHANGES_REQUESTED"]],
+    mutate: (e) => {
+      e.pull_request.draft = true;
+    },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /🛠️ Changes requested by @reviewer\[bot\]/);
+  assert.doesNotMatch(r.stdout, /PATCH/);
+});
+
+test("bot verdict on a merged PR that still has a label: posts no verdict", () => {
+  const r = runReview({
+    login: BOT,
+    state: "approved",
+    tag: "6",
+    mutate: (e) => {
+      e.pull_request.state = "closed";
+      e.pull_request.merged = true;
+    },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(messagePosts(r), []);
+  assert.match(r.stdout, /Released label/);
+});
+
+test("bot verdict creates the thread: Open tag, author pinged once, by the verdict", () => {
+  const r = runReview({
+    login: BOT,
+    state: "approved",
+    reviews: [[BOT, "APPROVED"]],
+    mutate: (e) => {
+      e.pull_request.labels = [];
+    },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /Created thread DRY_RUN_THREAD_ID with tag Open/);
+  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\] — cc <@666666666666666666>/);
+  assert.equal(r.stdout.match(AUTHOR_PING)?.length, 1);
+});
+
+test("bot review dismissed: names the dismissed review, no ping, keeps the tag", () => {
+  const r = runReview({
+    login: BOT,
+    state: "dismissed",
+    action: "dismissed",
+    tag: "5",
+    reviews: [["bob", "APPROVED"], [BOT, "DISMISSED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /"content":"↩️ Review by @reviewer\[bot\] dismissed — status: Approved"/);
+  assert.doesNotMatch(r.stdout, /"users":\[/);
+  assert.doesNotMatch(r.stdout, /PATCH/);
+});
+
+test("human review dismissed: tag is recomputed, message doesn't credit them with the new state", () => {
+  const r = runReview({
+    login: "bob",
+    state: "dismissed",
+    action: "dismissed",
+    tag: "3",
+    reviews: [["alice", "APPROVED"], ["bob", "DISMISSED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /"applied_tags":\["5"\]/);
+  assert.match(r.stdout, /↩️ Review by @bob dismissed — status: Approved/);
+  assert.doesNotMatch(r.stdout, /Approved by @bob/);
+});
+
+test("human requests changes again: posts although the tag stays the same", () => {
+  const r = runReview({
+    login: "bob",
+    state: "changes_requested",
+    tag: "3",
+    reviews: [["bob", "CHANGES_REQUESTED"], ["bob", "CHANGES_REQUESTED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /🛠️ Changes requested by @bob — cc <@666666666666666666>/);
+  assert.doesNotMatch(r.stdout, /PATCH/);
+});
+
+test("human approves after a bot requested changes: tag flips to Approved", () => {
+  const r = runReview({
+    login: "bob",
+    state: "approved",
+    tag: "2",
+    reviews: [[BOT, "CHANGES_REQUESTED"], ["bob", "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /"applied_tags":\["5"\]/);
+  assert.match(r.stdout, /✅ Approved by @bob/);
+});
+
+test("blocking reviewer comments, then another person approves: tag stays Changes Requested", () => {
+  const r = runReview({
+    login: "alice",
+    state: "approved",
+    tag: "3",
+    reviews: [["bob", "CHANGES_REQUESTED"], ["bob", "COMMENTED"], ["alice", "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /"applied_tags":/);
+  assert.match(r.stdout, /✅ Approved by @alice — changes are still requested/);
+});
+
+test("queued change request, approved since: tag shows the current verdict", () => {
+  const r = runReview({
+    login: "bob",
+    state: "changes_requested",
+    tag: "2",
+    reviews: [["bob", "CHANGES_REQUESTED"], ["bob", "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /"applied_tags":\["5"\]/);
+  assert.match(r.stdout, /🛠️ Changes requested by @bob/);
+});
+
+test("queued approval, PR made a draft since: keeps the Draft tag", () => {
+  const r = runReview({
+    login: "bob",
+    state: "approved",
+    tag: "1",
+    reviews: [["bob", "APPROVED"]],
+    env: {
+      DRY_RUN_FRESH_PR_JSON: freshPrFrom("review_changes_requested.json", (pr) => {
+        pr.draft = true;
+      }),
+    },
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /PATCH/);
+  assert.match(r.stdout, /✅ Approved by @bob/);
+});
+
+test("review_requested after only bot reviews: tag stays Open", () => {
+  const r = runFixture("review_requested.json", "pull_request", {
+    DRY_RUN_CURRENT_TAG_ID: "2",
+    DRY_RUN_REVIEWS_JSON: reviewsJson([BOT, "CHANGES_REQUESTED"]),
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /"applied_tags":/);
+  assert.match(r.stdout, /🔔 Review requested from/);
 });

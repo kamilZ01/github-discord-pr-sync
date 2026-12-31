@@ -37,6 +37,14 @@ const STATUS_LINES = {
   Closed: "🔴 Closed without merging",
 };
 
+// Keyed by the event's review.state. Plain comments ("commented") aren't here:
+// they change no tag and post no message.
+const REVIEW_LINES = {
+  approved: (login) => `✅ Approved by @${login}`,
+  changes_requested: (login) => `🛠️ Changes requested by @${login}`,
+  dismissed: (login) => `↩️ Review by @${login} dismissed`,
+};
+
 const THREAD_LABEL_PREFIX = "discord-thread:";
 const DISCORD_SNOWFLAKE_RE = /^\d{5,25}$/;
 const isTerminalState = (s) => s === "Merged" || s === "Closed";
@@ -218,6 +226,36 @@ function isBot(user) {
   return user && user.type === "Bot";
 }
 
+// What a review event reports, or null when the event isn't a review verdict
+// or a dismissal.
+//
+//   verdict     key of REVIEW_LINES
+//   login       the reviewer, also on a dismissal (there the sender dismissed it)
+//   byBot       bot verdicts are announced but never move the tag: Approved and
+//               Changes Requested always mean that a person said so
+//   pingsAuthor whether its message pings the PR author
+function reviewEvent(event, eventName) {
+  if (eventName !== "pull_request_review") return null;
+  const { action, review } = event;
+  const isVerdict =
+    action === "submitted" && (review.state === "approved" || review.state === "changes_requested");
+  if (!isVerdict && action !== "dismissed") return null;
+  const login = review.user?.login || "someone";
+  return {
+    verdict: isVerdict ? review.state : "dismissed",
+    login,
+    byBot: isBot(review.user),
+    pingsAuthor: isVerdict && login !== event.pull_request.user?.login,
+  };
+}
+
+// The lifecycle state a thread's tags show, or null if they aren't exactly
+// one lifecycle tag.
+function shownState(tags, tagIds) {
+  if (tags.length !== 1) return null;
+  return TAG_NAMES.find((name) => tagIds[name] === tags[0]) ?? null;
+}
+
 function parseNextLink(linkHeader) {
   if (!linkHeader) return null;
   const match = linkHeader.match(/<([^>]+)>;\s*rel="next"/);
@@ -256,9 +294,11 @@ async function recomputeStateFromScratch(pr, owner, repo) {
   if (pr.draft) return "Draft";
   const reviews = await fetchReviews(owner, repo, pr.number);
   const humanReviews = reviews.filter((r) => r.user && !isBot(r.user));
-  // Latest review per reviewer wins.
+  // Latest verdict per reviewer wins. A later plain comment doesn't withdraw
+  // a verdict, so it doesn't count here.
   const latestByUser = new Map();
   for (const r of humanReviews) {
+    if (r.state === "COMMENTED") continue;
     const prev = latestByUser.get(r.user.login);
     if (!prev || new Date(r.submitted_at) > new Date(prev.submitted_at)) {
       latestByUser.set(r.user.login, r);
@@ -275,8 +315,8 @@ async function recomputeStateFromScratch(pr, owner, repo) {
   return "Open";
 }
 
-async function computeDesiredState(event, eventName, owner, repo) {
-  const pr = event.pull_request;
+// `pr` is the freshly fetched PR: the event's own copy may be stale.
+async function computeDesiredState(event, eventName, pr, owner, repo) {
   const action = event.action;
 
   if (eventName === "pull_request") {
@@ -296,18 +336,9 @@ async function computeDesiredState(event, eventName, owner, repo) {
     }
   }
 
-  if (eventName === "pull_request_review") {
-    if (isBot(event.review.user)) return null; // ignore bot reviews
-    if (action === "submitted") {
-      const s = event.review.state;
-      if (s === "changes_requested") return "Changes Requested";
-      if (s === "approved") return await recomputeStateFromScratch(pr, owner, repo);
-      if (s === "commented") return null; // plain comment doesn't change state
-    }
-    if (action === "dismissed") {
-      return await recomputeStateFromScratch(pr, owner, repo);
-    }
-  }
+  // Not the event's own verdict: another reviewer may still block, the PR may
+  // be a draft, or a newer review may have replaced this one while it queued.
+  if (reviewEvent(event, eventName)) return await recomputeStateFromScratch(pr, owner, repo);
 
   return null;
 }
@@ -386,7 +417,7 @@ function threadMapping({ owner, repo }) {
 
 // ---------- Discord ops ----------
 
-function buildInitialPost(pr, userMap = {}) {
+function buildInitialPost(pr, userMap = {}, { pingAuthor = true } = {}) {
   const title = `**[#${pr.number} ${pr.title}](${pr.html_url})**`;
   const authorLogin = pr.user.login;
   const authorId = userMap[authorLogin];
@@ -395,7 +426,7 @@ function buildInitialPost(pr, userMap = {}) {
   const body = (pr.body || "").trim().slice(0, 300);
   const bodyLine = body ? `\n\n${body}${pr.body && pr.body.length > 300 ? "…" : ""}` : "";
   const content = `${title} by ${authorMention}\n${branches}${bodyLine}`;
-  const mentionUserIds = authorId ? [authorId] : [];
+  const mentionUserIds = authorId && pingAuthor ? [authorId] : [];
   return { content, mentionUserIds };
 }
 
@@ -412,8 +443,8 @@ function threadName(pr) {
   return raw.length > 100 ? raw.slice(0, 99) + "…" : raw;
 }
 
-async function createForumThread(pr, tagId, userMap = {}) {
-  const { content, mentionUserIds } = buildInitialPost(pr, userMap);
+async function createForumThread(pr, tagId, userMap = {}, { pingAuthor = true } = {}) {
+  const { content, mentionUserIds } = buildInitialPost(pr, userMap, { pingAuthor });
   const allowed_mentions =
     mentionUserIds.length > 0 ? { parse: [], users: mentionUserIds } : { parse: [] };
   const res = await discord(`/channels/${DISCORD_FORUM_CHANNEL_ID}/threads`, {
@@ -504,18 +535,23 @@ function buildStatusMessage({ desired, pr, event, eventName, userMap, tagChanged
     return { content, mentionUserIds };
   }
 
-  const actor = event.review?.user?.login || event.sender?.login || "someone";
-  let content = `${STATUS_LINES[desired]} by @${actor}`;
-
-  if (eventName === "pull_request_review" && event.action === "submitted") {
-    const authorLogin = event.pull_request?.user?.login;
-    if (authorLogin && authorLogin !== actor && userMap[authorLogin]) {
-      mentionUserIds.push(userMap[authorLogin]);
-      content += ` — cc <@${userMap[authorLogin]}>`;
+  // Report the review itself, not the tag: the tag may show someone else's
+  // verdict.
+  const review = reviewEvent(event, eventName);
+  if (review) {
+    let content = REVIEW_LINES[review.verdict](review.login);
+    if (review.verdict === "dismissed") content += ` — status: ${desired}`;
+    if (review.verdict === "approved" && desired === "Changes Requested") {
+      content += " — changes are still requested";
     }
+    if (review.pingsAuthor && userMap[pr.user?.login]) {
+      content += ` — cc ${pushMention(pr.user.login)}`;
+    }
+    return { content, mentionUserIds };
   }
 
-  return { content, mentionUserIds };
+  const actor = event.sender?.login || "someone";
+  return { content: `${STATUS_LINES[desired]} by @${actor}`, mentionUserIds };
 }
 
 // ---------- Main ----------
@@ -590,21 +626,35 @@ async function main() {
     }
     await renameThread(threadId, current);
   } else {
-    // A closed PR always shows its final state, whatever this event says.
-    const desired = closed
-      ? current.merged ? "Merged" : "Closed"
-      : await computeDesiredState(event, eventName, owner, repo);
+    const name = threadName(current);
+    const review = reviewEvent(event, eventName);
+    let thread = null;
+    let desired;
+    if (closed) {
+      // A closed PR always shows its final state, whatever this event says.
+      desired = current.merged ? "Merged" : "Closed";
+    } else {
+      if (review?.byBot && threadId) {
+        // Keep the tag the thread has. Recomputing could move it: a pending
+        // re-review request, for one, isn't visible in the reviews.
+        thread = await readThread(threadId, name);
+        desired = shownState(thread.tags, tagIds);
+      }
+      desired ??= await computeDesiredState(event, eventName, current, owner, repo);
+    }
     if (!desired) {
       console.log("No state change required.");
       return;
     }
-    const name = threadName(current);
     let target;
     if (threadId) {
-      target = { threadId, thread: await readThread(threadId, name) };
+      target = { threadId, thread: thread ?? (await readThread(threadId, name)) };
     } else {
       await mapping.prepare();
-      const newId = await createForumThread(current, tagIds[desired], userMap);
+      const newId = await createForumThread(current, tagIds[desired], userMap, {
+        // One ping per run: a verdict's own message pings the author.
+        pingAuthor: !review?.pingsAuthor,
+      });
       await mapping.save(current, newId);
       console.log(`Created thread ${newId} with tag ${desired}`);
       // A new thread takes the same status-line rule as an existing one: a
@@ -671,12 +721,14 @@ async function syncThread({ threadId, thread, desired, pr, event, eventName, tag
 
   // review_requested and ready_for_review must post a status line even when the
   // tag stays the same (e.g. first review request on a fresh PR — state remains
-  // "Open"; or undrafting when the tag was already correct).
+  // "Open"; or undrafting when the tag was already correct). So must a review on
+  // an open PR: a second change request, or any bot verdict, moves no tag.
   const isReviewRequested =
     eventName === "pull_request" && event.action === "review_requested";
   const isReadyForReview =
     eventName === "pull_request" && event.action === "ready_for_review";
-  const needsStatusLine = tagChanged || isReviewRequested || isReadyForReview;
+  const isReview = !isTerminalState(desired) && reviewEvent(event, eventName) !== null;
+  const needsStatusLine = tagChanged || isReviewRequested || isReadyForReview || isReview;
 
   // Ensure thread is unarchived before any mutating PATCH. Discord rejects
   // PATCH on archived threads with error 50083 ("Thread is archived").
