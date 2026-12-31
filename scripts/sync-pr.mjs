@@ -249,11 +249,11 @@ function reviewEvent(event, eventName) {
   };
 }
 
-// The lifecycle state a thread's tags show, or null if they aren't exactly
-// one lifecycle tag.
+// The lifecycle state a thread's tags show, or null if they don't hold exactly
+// one lifecycle tag. Forum tags that people added don't count.
 function shownState(tags, tagIds) {
-  if (tags.length !== 1) return null;
-  return TAG_NAMES.find((name) => tagIds[name] === tags[0]) ?? null;
+  const states = TAG_NAMES.filter((name) => tags.includes(tagIds[name]));
+  return states.length === 1 ? states[0] : null;
 }
 
 function parseNextLink(linkHeader) {
@@ -289,22 +289,34 @@ async function fetchReviews(owner, repo, number) {
   return all;
 }
 
-async function recomputeStateFromScratch(pr, owner, repo) {
-  if (pr.state === "closed") return pr.merged ? "Merged" : "Closed";
-  if (pr.draft) return "Draft";
-  const reviews = await fetchReviews(owner, repo, pr.number);
-  const humanReviews = reviews.filter((r) => r.user && !isBot(r.user));
-  // Latest verdict per reviewer wins. A later plain comment doesn't withdraw
-  // a verdict, so it doesn't count here.
+// Reviewer login → review state of their latest verdict. A later plain comment
+// doesn't withdraw a verdict, so comments don't count.
+function latestVerdicts(reviews) {
   const latestByUser = new Map();
-  for (const r of humanReviews) {
-    if (r.state === "COMMENTED") continue;
+  for (const r of reviews) {
+    if (!r.user || r.state === "COMMENTED") continue;
     const prev = latestByUser.get(r.user.login);
     if (!prev || new Date(r.submitted_at) > new Date(prev.submitted_at)) {
       latestByUser.set(r.user.login, r);
     }
   }
-  const states = [...latestByUser.values()].map((r) => r.state);
+  return new Map([...latestByUser].map(([login, r]) => [login, r.state]));
+}
+
+// Whether anyone but `login`, bots included, has an open change request. The tag
+// can't answer this: it leaves out bots, and Draft or Re-review Requested hides it.
+async function othersRequestChanges(login, pr, owner, repo) {
+  const verdicts = latestVerdicts(await fetchReviews(owner, repo, pr.number));
+  verdicts.delete(login);
+  return [...verdicts.values()].includes("CHANGES_REQUESTED");
+}
+
+async function recomputeStateFromScratch(pr, owner, repo) {
+  if (pr.state === "closed") return pr.merged ? "Merged" : "Closed";
+  if (pr.draft) return "Draft";
+  const reviews = await fetchReviews(owner, repo, pr.number);
+  const humanReviews = reviews.filter((r) => r.user && !isBot(r.user));
+  const states = [...latestVerdicts(humanReviews).values()];
   if (states.includes("CHANGES_REQUESTED")) return "Changes Requested";
   if (states.includes("APPROVED")) return "Approved";
   // No blocking reviews. Are reviewers currently requested?
@@ -491,7 +503,17 @@ async function postThreadMessage(threadId, content, mentionUserIds = []) {
 // here. GitHub fires a separate pull_request.review_requested event for each
 // reviewer pre-assigned at PR creation, so those reviewers get pinged via the
 // review_requested branch — mentioning them again on "opened" would double-ping.
-function buildStatusMessage({ desired, pr, event, eventName, userMap, tagChanged }) {
+//
+// stillBlocked: this event approves, but another reviewer still requests changes.
+function buildStatusMessage({
+  desired,
+  pr,
+  event,
+  eventName,
+  userMap,
+  tagChanged,
+  stillBlocked,
+}) {
   const mentionUserIds = [];
   const pushMention = (login) => {
     const id = userMap[login];
@@ -541,9 +563,7 @@ function buildStatusMessage({ desired, pr, event, eventName, userMap, tagChanged
   if (review) {
     let content = REVIEW_LINES[review.verdict](review.login);
     if (review.verdict === "dismissed") content += ` — status: ${desired}`;
-    if (review.verdict === "approved" && desired === "Changes Requested") {
-      content += " — changes are still requested";
-    }
+    if (stillBlocked) content += " — changes are still requested";
     if (review.pingsAuthor && userMap[pr.user?.login]) {
       content += ` — cc ${pushMention(pr.user.login)}`;
     }
@@ -646,6 +666,10 @@ async function main() {
       console.log("No state change required.");
       return;
     }
+    const stillBlocked =
+      !closed &&
+      review?.verdict === "approved" &&
+      (await othersRequestChanges(review.login, current, owner, repo));
     let target;
     if (threadId) {
       target = { threadId, thread: thread ?? (await readThread(threadId, name)) };
@@ -663,7 +687,16 @@ async function main() {
       // takes the existing-thread path and posts it.
       target = { threadId: newId, thread: { tags: [tagIds[desired]], name, archived: false } };
     }
-    await syncThread({ ...target, desired, pr: current, event, eventName, tagIds, userMap });
+    await syncThread({
+      ...target,
+      desired,
+      pr: current,
+      event,
+      eventName,
+      tagIds,
+      userMap,
+      stillBlocked,
+    });
   }
 
   // Last step, so a failed Discord call above leaves the mapping for a retry.
@@ -693,9 +726,10 @@ async function readThread(threadId, stubName) {
     // state without network access. DRY_RUN_CURRENT_THREAD_NAME uses ?? (not ||)
     // so empty string is a valid stub; when unset, defaults to stubName (no name
     // change). DRY_RUN_CURRENT_ARCHIVED defaults to false when unset.
+    // DRY_RUN_CURRENT_TAG_ID takes several ids, comma-separated.
     const stub = process.env.DRY_RUN_CURRENT_TAG_ID;
     return {
-      tags: stub ? [stub] : [],
+      tags: stub ? stub.split(",") : [],
       name: process.env.DRY_RUN_CURRENT_THREAD_NAME ?? stubName,
       archived: process.env.DRY_RUN_CURRENT_ARCHIVED === "true",
     };
@@ -711,7 +745,17 @@ async function readThread(threadId, stubName) {
 // Bring a thread's tag, name and archive state in line with `desired`,
 // posting a status line when something worth reporting changed. `thread` is
 // its current state, from readThread or, for a thread just created, known.
-async function syncThread({ threadId, thread, desired, pr, event, eventName, tagIds, userMap }) {
+async function syncThread({
+  threadId,
+  thread,
+  desired,
+  pr,
+  event,
+  eventName,
+  tagIds,
+  userMap,
+  stillBlocked,
+}) {
   const desiredTagId = tagIds[desired];
   const newName = threadName(pr);
   const { tags: currentTags, name: currentName, archived: currentlyArchived } = thread;
@@ -770,6 +814,7 @@ async function syncThread({ threadId, thread, desired, pr, event, eventName, tag
     eventName,
     userMap,
     tagChanged,
+    stillBlocked,
   });
   await postThreadMessage(threadId, content, mentionUserIds);
   await archiveIfTerminal();

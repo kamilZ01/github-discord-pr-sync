@@ -240,7 +240,9 @@ In one test repo, after wiring the caller workflow:
   still get threads.
 - Bot reviews post a message when they approve, request changes or are dismissed, but they
   never move the forum tag: `Approved` and `Changes Requested` always mean that a person
-  said so. Plain review comments, from people or bots, post nothing.
+  said so. When someone approves while another reviewer, person or bot, still requests
+  changes, the approval's message says so. Plain review comments, from people or bots,
+  post nothing.
 - When a PR is merged or closed, the thread name is prefixed with `🟣` (merged) or
   `🔴` (closed without merge) so terminal PRs are easy to spot in the channel list.
   The prefix is removed if the PR is reopened. Editing a merged/closed PR's title

@@ -7,7 +7,8 @@
 // (needed by the review_requested path). DISCORD_TAG_IDS_JSON is set so
 // resolveTagIds skips the Discord channel fetch. The Discord /channels/:id
 // GET used by getThread is not called under dry-run — tests can instead set
-// DRY_RUN_CURRENT_TAG_ID to simulate a thread that already has a given tag,
+// DRY_RUN_CURRENT_TAG_ID to simulate a thread that already has a given tag
+// (or several, comma-separated),
 // DRY_RUN_CURRENT_THREAD_NAME to simulate the current thread name (defaults
 // to the computed new name when unset, so existing tests are unaffected), and
 // DRY_RUN_CURRENT_ARCHIVED to simulate an archived thread (defaults to false).
@@ -1085,8 +1086,33 @@ test("bot verdict while a re-review is pending: keeps the Re-review Requested ta
     reviews: [["bob", "CHANGES_REQUESTED"], [BOT, "APPROVED"]],
   });
   assert.equal(r.code, 0, r.stderr);
-  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\]/);
+  // The person's change request still stands, though the tag no longer shows it.
+  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\] — changes are still requested/);
   assert.doesNotMatch(r.stdout, /PATCH/);
+});
+
+test("bot verdict on a thread with an extra forum tag: keeps the lifecycle tag, drops the extra", () => {
+  const r = runReview({
+    login: BOT,
+    state: "approved",
+    tag: "4,99",
+    reviews: [["bob", "CHANGES_REQUESTED"], [BOT, "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /"applied_tags":\["4"\]/);
+  assert.doesNotMatch(r.stdout, /"applied_tags":\["3"\]/);
+});
+
+test("bot approves after its own change request: message mentions no open change request", () => {
+  const r = runReview({
+    login: BOT,
+    state: "approved",
+    tag: "2",
+    reviews: [[BOT, "CHANGES_REQUESTED"], [BOT, "APPROVED"]],
+  });
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /✅ Approved by @reviewer\[bot\]/);
+  assert.doesNotMatch(r.stdout, /still requested/);
 });
 
 test("bot approves while a person still blocks: message says so, tag stays Changes Requested", () => {
@@ -1202,7 +1228,8 @@ test("human approves after a bot requested changes: tag flips to Approved", () =
   });
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /"applied_tags":\["5"\]/);
-  assert.match(r.stdout, /✅ Approved by @bob/);
+  // The tag counts people only, so the message is where the bot's block shows.
+  assert.match(r.stdout, /✅ Approved by @bob — changes are still requested/);
 });
 
 test("blocking reviewer comments, then another person approves: tag stays Changes Requested", () => {
