@@ -107,7 +107,7 @@ jobs:
       group: discord-pr-sync-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     steps:
-      - uses: kamilZ01/github-discord-pr-sync@5374d19221802221eb269a48a173c4986187a36c # v1.4.0
+      - uses: kamilZ01/github-discord-pr-sync@823e11042b88d0d63ff49a736e09d8700524e6fc # v1.5.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           discord-bot-token: ${{ secrets.DISCORD_BOT_TOKEN }}
